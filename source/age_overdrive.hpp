@@ -23,6 +23,8 @@ namespace AGEOverdrive
 		bool EnableHighResTimer = true;
 		bool PinToFirstCCD = true;
 		uint32_t AffinityMask = 0x0555; // 6 physical cores on Ryzen CCD0 (logical 0,2,4,6,8,10)
+		bool Force120DPIFonts = true;
+		float FontScale = 1.20f;
 		bool LogPerformanceStats = true;
 	};
 

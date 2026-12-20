@@ -6,6 +6,8 @@
 #include <stdarg.h>
 #include <string.h>
 #include <algorithm>
+#include <vector>
+#include <math.h>
 
 #pragma comment(lib, "winmm.lib")
 
@@ -21,6 +23,47 @@ namespace AGEOverdrive
 	static bool g_ScrollScaled = false;
 	static int32_t g_OrigScrollAmount = 0;
 	static int32_t g_OrigScrollIncrease = 0;
+	static std::vector<HFONT> g_ScaledFonts;
+	static uint32_t g_ScaledFontCount = 0;
+
+	using PFN_D3DXCreateFont = HRESULT(WINAPI*)(void* pDevice, HFONT hFont, void** ppFont);
+
+	static HRESULT WINAPI Hook_D3DXCreateFont(void* pDevice, HFONT hFont, void** ppFont)
+	{
+		// Original IAT thunk in RUS.exe for D3DX81ab.dll!D3DXCreateFont
+		auto origFn = *reinterpret_cast<PFN_D3DXCreateFont*>(0x0094F9A8);
+		if (!origFn)
+			return E_FAIL;
+
+		HFONT fontToUse = hFont;
+		if (hFont && g_Config.FontScale > 0.5f && fabsf(g_Config.FontScale - 1.0f) > 0.01f)
+		{
+			LOGFONTA lf = {};
+			if (GetObjectA(hFont, sizeof(lf), &lf) == sizeof(lf))
+			{
+				const int origH = lf.lfHeight;
+				if (origH != 0)
+				{
+					int newH = static_cast<int>(roundf(static_cast<float>(origH) * g_Config.FontScale));
+					if (newH == 0)
+						newH = (origH < 0) ? -1 : 1;
+					lf.lfHeight = newH;
+					lf.lfWidth = 0; // Let GDI preserve natural aspect ratio
+					lf.lfQuality = CLEARTYPE_QUALITY;
+					HFONT scaled = CreateFontIndirectA(&lf);
+					if (scaled)
+					{
+						g_ScaledFonts.push_back(scaled);
+						g_ScaledFontCount++;
+						fontToUse = scaled;
+						Logf("[FONT] Scaled '%s' height %d -> %d (x%.2f)", lf.lfFaceName, origH, newH, g_Config.FontScale);
+					}
+				}
+			}
+		}
+
+		return origFn(pDevice, fontToUse, ppFont);
+	}
 
 	// QPC telemetry
 	static LARGE_INTEGER g_QpcFreq = {};
@@ -245,6 +288,13 @@ namespace AGEOverdrive
 		g_Config.EnableHighResTimer = GetPrivateProfileIntA("System", "EnableHighResTimer", 1, iniPath) != 0;
 		g_Config.PinToFirstCCD = GetPrivateProfileIntA("System", "PinToFirstCCD", 1, iniPath) != 0;
 
+		g_Config.Force120DPIFonts = GetPrivateProfileIntA("UI", "Force120DPIFonts", 1, iniPath) != 0;
+		char fontScaleBuf[32] = {};
+		GetPrivateProfileStringA("UI", "FontScale", "1.20", fontScaleBuf, sizeof(fontScaleBuf), iniPath);
+		float fs = static_cast<float>(atof(fontScaleBuf));
+		if (fs >= 0.75f && fs <= 2.50f)
+			g_Config.FontScale = fs;
+
 		char maskBuf[32] = {};
 		GetPrivateProfileStringA("System", "AffinityMaskHex", "0x0555", maskBuf, sizeof(maskBuf), iniPath);
 		uint32_t parsedMask = strtoul(maskBuf, nullptr, 0);
@@ -358,6 +408,25 @@ namespace AGEOverdrive
 			memcpy(&patchCall[1], &rel32, sizeof(int32_t));
 			WriteMemoryChecked(0x005CAEE7, expectedCall, patchCall, 5, "Hook per-frame TRenderer.GetThingUIDAtPos (Hover Cache)");
 		}
+
+		// 8. Force built-in 120 DPI font mode (g_fntUse120DPI default @ VA 0x009296C4)
+		if (g_Config.Force120DPIFonts)
+		{
+			const uint8_t expected0 = 0x00;
+			const uint8_t patch1 = 0x01;
+			WriteMemoryChecked(0x009296C4, &expected0, &patch1, 1, "Default fntUse120DPI -> 1");
+		}
+
+		// 9. Hook D3DXCreateFont call site @ VA 0x004C49D7 for global font scaling + ClearType
+		if (fabsf(g_Config.FontScale - 1.0f) > 0.01f)
+		{
+			const uint8_t expectedFontCall[5] = { 0xE8, 0x80, 0xD8, 0xFE, 0xFF };
+			uint8_t patchFontCall[5] = { 0xE8, 0, 0, 0, 0 };
+			const uintptr_t hookAddr = reinterpret_cast<uintptr_t>(&Hook_D3DXCreateFont);
+			const int32_t rel32 = static_cast<int32_t>(hookAddr - (0x004C49D7 + 5));
+			memcpy(&patchFontCall[1], &rel32, sizeof(int32_t));
+			WriteMemoryChecked(0x004C49D7, expectedFontCall, patchFontCall, 5, "Hook D3DXCreateFont (1080p Font Scale + ClearType)");
+		}
 	}
 
 	void Initialize(HMODULE /*hSelf*/)
@@ -391,9 +460,9 @@ namespace AGEOverdrive
 			fopen_s(&g_LogFile, logPath, "w");
 		}
 
-		Logf("=== AGE-Overdrive Engine Mod v1.0 Initialized ===");
+		Logf("=== AGE-Overdrive Engine Mod v1.1 Initialized ===");
 		Logf("Host executable: %s", exePath);
-		Logf("Config: TargetFPS=%d, HwVP=%d, FlipDiscard=%d, StateCache=%d, DynVB=%d, NoBorders=%d, HoverCache=%d (%dms/%dms)",
+		Logf("Config: TargetFPS=%d, HwVP=%d, FlipDiscard=%d, StateCache=%d, DynVB=%d, NoBorders=%d, HoverCache=%d (%dms/%dms), 120DPI=%d, FontScale=%.2f",
 			g_Config.TargetFPS,
 			(int)g_Config.ForceHardwareVertexProcessing,
 			(int)g_Config.ForceFlipDiscardWindowed,
@@ -402,7 +471,9 @@ namespace AGEOverdrive
 			(int)g_Config.DisableRegionBorders,
 			(int)g_Config.EnableHoverHitTestCache,
 			g_Config.HoverThrottleMs,
-			g_Config.StationaryHoverRefreshMs);
+			g_Config.StationaryHoverRefreshMs,
+			(int)g_Config.Force120DPIFonts,
+			g_Config.FontScale);
 
 		g_IsRUSExe = (_stricmp(exeName, "RUS.exe") == 0);
 		if (g_IsRUSExe)
@@ -421,6 +492,11 @@ namespace AGEOverdrive
 		if (!g_Initialized)
 			return;
 		Logf("=== AGE-Overdrive Shutdown ===");
+		for (HFONT hf : g_ScaledFonts)
+		{
+			if (hf) DeleteObject(hf);
+		}
+		g_ScaledFonts.clear();
 		if (g_Config.EnableHighResTimer && g_IsRUSExe)
 			timeEndPeriod(1);
 		if (g_LogFile)
